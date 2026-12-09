@@ -77,8 +77,12 @@ def config_entry(hass: HomeAssistant) -> MockConfigEntry:
 
 
 @pytest.fixture
-def mock_api(aioclient_mock: AiohttpClientMocker) -> AiohttpClientMocker:
+def mock_api(
+    aioclient_mock: AiohttpClientMocker, monkeypatch: pytest.MonkeyPatch
+) -> AiohttpClientMocker:
     """Mock every endpoint the integration polls."""
+    # The 25-hour first-run backfill spans three 12-hour requests per endpoint.
+    monkeypatch.setattr("custom_components.solaredge_v2.api.MAX_CALLS_PER_MINUTE", 20)
     aioclient_mock.get(SITE_URL, json=load_json("site.json"))
     aioclient_mock.get(f"{SITE_URL}/devices", json=load_json("devices.json"))
     aioclient_mock.get(f"{SITE_URL}/meters/telemetry", json=load_json("meters_telemetry.json"))

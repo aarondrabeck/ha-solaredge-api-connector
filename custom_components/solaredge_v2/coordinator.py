@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import datetime, timedelta
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
@@ -33,6 +34,7 @@ from .api import (
     SolarEdgeCreditLimitError,
     SolarEdgeError,
     SolarEdgeForbiddenError,
+    SolarEdgeNotFoundError,
     SolarEdgeRateLimitError,
 )
 from .budget import BudgetConfig, CreditLedger, PollPlan, is_due, plan
@@ -44,6 +46,7 @@ from .const import (
     CONF_SITE_ID,
     COUNTER_BACKFILL,
     COUNTER_MAX_WINDOW,
+    COUNTER_REQUEST_WINDOW,
     DEFAULT_BILLING_DAY,
     DEFAULT_DAY_SHARE,
     DEFAULT_ENERGY_INTERVAL,
@@ -200,6 +203,7 @@ class SolarEdgeCoordinator(DataUpdateCoordinator[dict[str, float]]):
             "storage": None,
             "site_power": False,
             "site_lifetime": False,
+            "inverter_lifetime": None,
         }
         self.values: dict[str, float] = {}
         self.battery_values: dict[str, dict[str, float]] = {}
@@ -253,9 +257,13 @@ class SolarEdgeCoordinator(DataUpdateCoordinator[dict[str, float]]):
     @property
     def energy_calls(self) -> int:
         """Credits one energy-counter refresh costs."""
-        calls = 0 if self.capabilities["meters"] is False else 1
+        windows = math.ceil(
+            (self.budget_config.energy_interval + timedelta(hours=1)) / COUNTER_REQUEST_WINDOW
+        )
+        calls = 0 if self.capabilities["meters"] is False else windows
+        calls += windows if self.capabilities["inverter_lifetime"] else 0
+        calls += windows if self.has_battery else 0
         calls += 1 if self.capabilities["site_lifetime"] else 0
-        calls += 1 if self.has_battery else 0
         return max(calls, 1)
 
     @property
@@ -574,8 +582,29 @@ class SolarEdgeCoordinator(DataUpdateCoordinator[dict[str, float]]):
                     METER_COUNTER_KEYS,
                 )
             except SolarEdgeForbiddenError:
-                _LOGGER.warning("Meter counters not permitted; using site lifetime energy")
+                _LOGGER.warning("Meter counters not permitted; falling back to inverter counters")
                 self.capabilities["meters"] = False
+
+        if self.capabilities["inverter_lifetime"] is not False:
+            if "solar" in counters:
+                self.capabilities["inverter_lifetime"] = None
+            else:
+                # Grid or battery counters may have advanced during an inverter data gap.
+                inverter_start = start
+                if last_hour := self.counter_state.get("solar", {}).get("last_hour"):
+                    next_hour = datetime.fromisoformat(last_hour) + timedelta(hours=1)
+                    inverter_start = max(now - COUNTER_MAX_WINDOW, min(start, next_hour))
+                try:
+                    inverters = await self.client.get_inverter_lifetime_energy(
+                        self.site_id, inverter_start, now
+                    )
+                except SolarEdgeForbiddenError, SolarEdgeNotFoundError:
+                    _LOGGER.debug("Inverter counters unavailable; using site lifetime energy")
+                    self.capabilities["inverter_lifetime"] = False
+                else:
+                    self.capabilities["inverter_lifetime"] = True
+                    if inverters and all(inverters.values()):
+                        counters["solar"] = inverters
 
         self.capabilities["site_lifetime"] = "solar" not in counters
         if self.capabilities["site_lifetime"]:

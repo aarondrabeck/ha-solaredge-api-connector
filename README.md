@@ -32,6 +32,7 @@ Every call costs one credit, so it polls in groups and spaces them out based on 
 - **Adaptive.** Each 5-minute tick recomputes intervals from the remaining credits and the days left in the cycle. If restarts or other usage eat credits, polling slows down instead of running out.
 - **Restart-safe.** The last values, credit ledger and inventory are stored on disk, so restarting Home Assistant costs no credits.
 - **No data loss from slow polling.** Lifetime counters carry 15-minute timestamps. Each fetch backfills every hour since the previous one into long-term statistics.
+- **Sites without a production meter.** The energy poll reads the cumulative production of all inverters in one call per 12-hour window. A routine three-hour poll uses the same credit as the site lifetime reading it replaces. Longer backfills split meter, inverter and storage requests into 12-hour windows. If inverter readings are unavailable, the site lifetime reading still updates the Solar energy sensor.
 - **Hard stop.** On SolarEdge's `429 Monthly credit limit reached`, polling pauses and a repair issue appears until the cycle resets.
 - **Bulk endpoints.** One telemetry call returns every meter or battery and every metric.
 

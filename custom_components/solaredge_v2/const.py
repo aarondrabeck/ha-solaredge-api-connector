@@ -35,7 +35,9 @@ MIN_POLL_INTERVAL: Final = timedelta(minutes=15)
 INVENTORY_REFRESH: Final = timedelta(days=7)
 # How far back to look for the latest telemetry bucket (data can lag).
 TELEMETRY_LOOKBACK: Final = timedelta(hours=3)
-# Counter backfill on first run, and the API's maximum counter window.
+# Basic Monitoring limits each lifetime-counter request to 12 hours.
+COUNTER_REQUEST_WINDOW: Final = timedelta(hours=12)
+# Counter backfill on first run, and the maximum recovery horizon.
 COUNTER_BACKFILL: Final = timedelta(hours=25)
 COUNTER_MAX_WINDOW: Final = timedelta(days=7) - timedelta(minutes=5)
 
