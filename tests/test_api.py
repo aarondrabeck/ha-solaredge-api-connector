@@ -129,3 +129,47 @@ async def test_error_mapping(
     assert calls == [1]
     if isinstance(exc_info.value, SolarEdgeRateLimitError):
         assert exc_info.value.retry_after == 42
+
+
+async def test_inverter_backfill_windows(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A long recovery merges serials and shared boundaries with one credit per window."""
+    split = START + timedelta(hours=12)
+    end = split + timedelta(hours=12)
+    for lower, upper, samples in (
+        (START, split, [(split, 1.5), (START, 0)]),
+        (split, end, [(split, 1.5), (end, 2)]),
+    ):
+        aioclient_mock.get(
+            f"{SITE_URL}/inverters/lifetime-energy",
+            params={"from": format_datetime(lower), "to": format_datetime(upper)},
+            json={
+                "inverters": [
+                    {
+                        "serialNumber": "A",
+                        "unit": "KWH",
+                        "lifetimeEnergy": [
+                            {"timestamp": ts.isoformat(), "value": v} for ts, v in samples
+                        ]
+                        + [{"timestamp": end.isoformat(), "value": None}, {"value": 20}],
+                    },
+                    {
+                        "serialNumber": "B",
+                        "unit": "MWH",
+                        "lifetimeEnergy": [{"timestamp": upper.isoformat(), "value": 3}],
+                    },
+                    {"serialNumber": "silent"},
+                ]
+            },
+        )
+    calls: list[int] = []
+    readings = await _client(hass, calls).get_inverter_lifetime_energy(
+        SITE_ID, START, end + timedelta(microseconds=500)
+    )
+    assert readings == {
+        "A": [(START, 0), (split, 1500), (end, 2000)],
+        "B": [(split, 3_000_000), (end, 3_000_000)],
+        "silent": [],
+    }
+    assert calls == [1, 1]

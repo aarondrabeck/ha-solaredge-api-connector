@@ -17,7 +17,7 @@ from typing import Any
 
 import aiohttp
 
-from .const import API_BASE_URL, MAX_CALLS_PER_MINUTE
+from .const import API_BASE_URL, COUNTER_REQUEST_WINDOW, MAX_CALLS_PER_MINUTE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,11 +57,15 @@ class SolarEdgeCreditLimitError(SolarEdgeError):
     """Monthly credit allowance exhausted (429 'Monthly credit limit reached.')."""
 
 
-def format_datetime(value: datetime) -> str:
-    """Format a timestamp the API accepts; it rejects values without a zone."""
+def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise ValueError("SolarEdge API timestamps must be timezone aware")
-    return value.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return value.astimezone(UTC).replace(microsecond=0)
+
+
+def format_datetime(value: datetime) -> str:
+    """Format a timestamp the API accepts; it rejects values without a zone."""
+    return _as_utc(value).isoformat().replace("+00:00", "Z")
 
 
 def parse_datetime(value: str) -> datetime:
@@ -308,43 +312,74 @@ class SolarEdgeClient:
         self, site_id: int, start: datetime, end: datetime
     ) -> CounterReadings:
         """Return onboard meter counters (import/export/production/consumption)."""
-        data = await self._get(
+        return await self._get_lifetime_counters(
             f"/sites/{site_id}/meters/lifetime-energy",
-            [("from", format_datetime(start)), ("to", format_datetime(end))],
+            start,
+            end,
+            "meters",
+            ("productionEnergy", "consumptionEnergy", "importEnergy", "exportEnergy"),
+            default_serial="meter",
         )
-        readings = CounterReadings()
-        for meter in data.get("meters") or []:
-            serial = meter.get("serialNumber") or "meter"
-            unit = meter.get("unit")
-            for direction in (
-                "productionEnergy",
-                "consumptionEnergy",
-                "importEnergy",
-                "exportEnergy",
-            ):
-                series = parse_series(meter.get(direction))
-                if series:
-                    readings.directions.setdefault(direction, {})[serial] = [
-                        (ts, scale_to_base(v, unit)) for ts, v in series
-                    ]
-        return readings
+
+    async def get_inverter_lifetime_energy(
+        self, site_id: int, start: datetime, end: datetime
+    ) -> dict[str, Series]:
+        """Return each active inverter's cumulative production in Wh."""
+        readings = await self._get_lifetime_counters(
+            f"/sites/{site_id}/inverters/lifetime-energy",
+            start,
+            end,
+            "inverters",
+            ("lifetimeEnergy",),
+        )
+        return readings.directions.get("lifetimeEnergy", {})
 
     async def get_storage_lifetime_energy(
         self, site_id: int, start: datetime, end: datetime
     ) -> CounterReadings:
         """Return onboard battery charge/discharge counters."""
-        data = await self._get(
+        return await self._get_lifetime_counters(
             f"/sites/{site_id}/storage/lifetime-energy",
-            [("from", format_datetime(start)), ("to", format_datetime(end))],
+            start,
+            end,
+            "batteries",
+            ("lifetimeEnergyCharged", "lifetimeEnergyDischarged"),
+            default_serial="battery",
         )
+
+    async def _get_lifetime_counters(
+        self,
+        path: str,
+        start: datetime,
+        end: datetime,
+        collection: str,
+        directions: tuple[str, ...],
+        *,
+        default_serial: str | None = None,
+    ) -> CounterReadings:
+        """Read a backfill range in the 12-hour windows allowed by Basic Monitoring."""
         readings = CounterReadings()
-        for battery in data.get("batteries") or []:
-            serial = battery.get("serialNumber") or "battery"
-            unit = battery.get("unit")
-            for direction in ("lifetimeEnergyCharged", "lifetimeEnergyDischarged"):
-                series = parse_series(battery.get(direction))
-                if series:
-                    readings.directions.setdefault(direction, {})[serial] = [
-                        (ts, scale_to_base(v, unit)) for ts, v in series
-                    ]
+        start, end = _as_utc(start), _as_utc(end)
+        while start < end:
+            until = min(start + COUNTER_REQUEST_WINDOW, end)
+            data = await self._get(
+                path, [("from", format_datetime(start)), ("to", format_datetime(until))]
+            )
+            for device in data.get(collection) or []:
+                serial = device.get("serialNumber") or default_serial
+                if not serial:
+                    continue
+                for direction in directions:
+                    samples = parse_series(device.get(direction))
+                    # An active but silent inverter must not be dropped from the site total.
+                    if not samples and collection != "inverters":
+                        continue
+                    series = readings.directions.setdefault(direction, {}).setdefault(serial, [])
+                    last = series[-1][0] if series else None
+                    series.extend(
+                        (ts, scale_to_base(value, device.get("unit")))
+                        for ts, value in samples
+                        if last is None or ts > last
+                    )
+            start = until
         return readings
